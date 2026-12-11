@@ -58,7 +58,10 @@ class I4bPlannerConfig:
         comfort: Comfort penalties (``ws * s^2`` on both bounds if None).
         T_hp_min: Lower bound on the supply temperature [degC].
         T_hp_max: Upper bound on the supply temperature [degC].
-        Qth_max: Upper bound on the thermal power [kW].
+        Qth_max: Default thermal power cap [kW]; ``obs["qth_max"]`` overrides it.
+        defrost_dip: Peak relative COP loss from defrosting near 0.5 degC (0 = off).
+        max_slew_K: Largest upward supply-temperature step per stage [K]
+            (0 = unlimited). Adds ``u_prev`` as last OCP state, see :meth:`I4bPlanner.forward`.
     """
 
     building_params: dict | None = None
@@ -78,10 +81,14 @@ class I4bPlannerConfig:
     T_hp_min: float = 5.0
     T_hp_max: float = 65.0
     Qth_max: float = 26.0
+    defrost_dip: float = 0.0
+    max_slew_K: float = 0.0
 
     def __post_init__(self) -> None:
         if self.method not in SUPPORTED_METHODS:
             raise ValueError(f"method must be one of {SUPPORTED_METHODS}, got {self.method!r}")
+        if self.defrost_dip < 0.0 or self.max_slew_K < 0.0:
+            raise ValueError("defrost_dip and max_slew_K must be >= 0")
 
 
 # TODO: Batch solving across building methods (e.g. a 2R2C and a 4R3C house in
@@ -159,6 +166,8 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
             T_hp_min=self.cfg.T_hp_min,
             T_hp_max=self.cfg.T_hp_max,
             Qth_max=self.cfg.Qth_max,
+            defrost_dip=self.cfg.defrost_dip,
+            max_slew_K=self.cfg.max_slew_K,
         )
         diff_mpc = AcadosDiffMpcTorch(
             ocp=ocp,
@@ -171,6 +180,7 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
             dtype=self.cfg.dtype,
         )
         self.param_manager = param_manager
+        self.n_building_states = Ad.shape[0]
         self.diff_mpc = diff_mpc
         self._param_space = param_space
         self._default_param = default_param
@@ -201,6 +211,11 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
                                     value, long ones cut.
                     "comfort":      {"lower": ..., "upper": ...} scales of
                                     cfg.comfort, default 1; scalar, (B, 1) or (B, N_fc)
+                    "qth_max":      thermal power cap [kW], default cfg.Qth_max;
+                                    also accepted as a forecast
+                    "u_prev":       (B, 1) last supply temperature [degC], only
+                                    with cfg.max_slew_K > 0; default the HP
+                                    return temperature state[:, -1:]
 
                 Without a "price" forecast the objective is energy-only
                 (``grid_signal == 1``), see :class:`I4bPlannerConfig` for the
@@ -229,6 +244,7 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
         channels |= {
             "T_set_lower": setpoints.get("T_set_lower"),
             "T_set_upper": setpoints.get("T_set_upper"),
+            "qth_max": obs.get("qth_max"),
         }
         params_dict: dict[str, Any] = {}
         for name, current_value in channels.items():
@@ -268,6 +284,12 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
 
         if params is not None:
             params_dict.update(_flatten_matrix_params(params))
+
+        if self.cfg.max_slew_K > 0.0 and x0.shape[1] == self.n_building_states:
+            u_prev = obs.get("u_prev")
+            u_prev = x0[:, -1:] if u_prev is None else torch.as_tensor(u_prev).reshape(-1, 1)
+            u_prev = u_prev.to(dtype=x0.dtype, device=x0.device).expand(batch_size, 1)
+            x0 = torch.cat([x0, u_prev], dim=-1)
 
         return self.diff_mpc(x0=x0, u0=action, params=params_dict, ctx=ctx)
 

@@ -184,9 +184,10 @@ def test_stagewise_parameter_order_and_gain_routing():
         grid_signal=np.full((2, 3, 1), 1.5),
         comfort_lower=np.full((2, 3, 1), 7.0),
         comfort_upper=np.full((2, 3, 1), 0.7),
+        qth_max=np.full((2, 3, 1), 9.0),
     )
 
-    assert values.shape == (2, 3, 7)
+    assert values.shape == (2, 3, 8)
     np.testing.assert_array_equal(values[..., 0], 4.0)
     np.testing.assert_array_equal(values[..., 1], np.arange(6.0).reshape(2, 3))
     np.testing.assert_array_equal(values[..., 2], 19.0)
@@ -194,6 +195,7 @@ def test_stagewise_parameter_order_and_gain_routing():
     np.testing.assert_array_equal(values[..., 4], 1.5)
     np.testing.assert_array_equal(values[..., 5], 7.0)
     np.testing.assert_array_equal(values[..., 6], 0.7)
+    np.testing.assert_array_equal(values[..., 7], 9.0)
 
 
 def test_ocp_dynamics_use_runtime_matrices_and_mass_flow():
@@ -211,7 +213,7 @@ def test_ocp_dynamics_use_runtime_matrices_and_mass_flow():
 
     x = np.array([18.0, 19.0, 17.0])
     u = np.array([35.0])
-    stagewise = np.array([5.0, 300.0, 20.0, 26.0, 1.0, 1.0, 1.0])
+    stagewise = np.array([5.0, 300.0, 20.0, 26.0, 1.0, 1.0, 1.0, 26.0])
     p_global = manager.differentiable_default_flat
     next_state, qth = evaluate(x, u, stagewise, p_global)
 
@@ -340,7 +342,9 @@ def test_export_defaults_keep_the_ws_penalty_and_limits():
     np.testing.assert_array_equal(ocp.cost.zl, [0.0, 0.0])
     np.testing.assert_array_equal(ocp.cost.Zl, [6.0, 6.0])
     np.testing.assert_array_equal(ocp.constraints.ubu, [65.0])
-    np.testing.assert_array_equal(ocp.constraints.uh, [ACADOS_INFTY, ACADOS_INFTY, 26.0])
+    np.testing.assert_array_equal(ocp.constraints.uh, np.full(4, ACADOS_INFTY))
+    np.testing.assert_array_equal(ocp.constraints.idxsh, [0, 1])
+    assert ocp.model.x.shape[0] == 3
 
     ocp, *_ = export_parametric_ocp(
         np.eye(3),
@@ -357,7 +361,10 @@ def test_export_defaults_keep_the_ws_penalty_and_limits():
     np.testing.assert_array_equal(ocp.cost.zl_e, [5.0, 0.5])
     np.testing.assert_array_equal(ocp.constraints.lbu, [20.0])
     np.testing.assert_array_equal(ocp.constraints.ubu, [55.0])
-    np.testing.assert_array_equal(ocp.constraints.uh, [ACADOS_INFTY, ACADOS_INFTY, 12.0])
+    _, manager, *_ = export_parametric_ocp(
+        np.eye(3), np.ones((3, 1)), np.ones((3, 2)), 0.25, 2, hp, Qth_max=12.0
+    )
+    assert float(manager.parameters["qth_max"].default[0]) == 12.0
 
 
 def test_comfort_scales_per_batch_element_in_forward(tmp_path):
@@ -387,3 +394,75 @@ def test_comfort_scales_per_batch_element_in_forward(tmp_path):
     plain = {k: v for k, v in obs.items() if k != "comfort"}
     _, u0_plain, *_ = planner(plain)
     torch.testing.assert_close(u0_plain[0], u0_plain[1])
+
+
+def _cold_obs(**extra):
+    return {
+        "state": [17.0, 17.0, 25.0],
+        "disturbances": {"T_amb": -5.0, "Qdot_gains": 0.0},
+        **extra,
+    }
+
+
+def _qth_along_horizon(x_traj, u_traj, mdot_hp=0.25):
+    return thermal_power_kw(mdot_hp, u_traj[0, :, 0], x_traj[0, :-1, 2])
+
+
+def test_stagewise_qth_max_caps_thermal_power(tmp_path):
+    planner = I4bPlanner(
+        cfg=I4bPlannerConfig(building_params=sfh_1919_1948_0_soc, n_horizon=8),
+        export_directory=tmp_path,
+    )
+
+    _, _, x_free, u_free, _ = planner(_cold_obs())
+    ctx, _, x_cap, u_cap, _ = planner(_cold_obs(forecast={"qth_max": [3.0, 3.0, 4.0]}))
+
+    assert np.all(ctx.status == 0)
+    assert float(_qth_along_horizon(x_free, u_free).max()) > 4.0  # the cap binds
+    qth = _qth_along_horizon(x_cap, u_cap)
+    assert float(qth[:2].max()) <= 3.0 + 1e-3
+    assert float(qth.max()) <= 4.0 + 1e-3
+
+
+def test_defrost_dip_raises_stage_cost_near_freezing():
+    hp = Heatpump_AW(mdot_HP=0.25)
+    costs = {}
+    for dip in (0.0, 0.3):
+        ocp, manager, *_ = export_parametric_ocp(
+            np.eye(3), np.ones((3, 1)), np.ones((3, 2)), 0.25, 2, hp, defrost_dip=dip
+        )
+        cost = ca.Function(
+            "cost",
+            [ocp.model.x, ocp.model.u, ocp.model.p, ocp.model.p_global],
+            [ocp.model.cost_expr_ext_cost],
+        )
+        p_global = manager.differentiable_default_flat
+        x, u = np.array([20.0, 20.0, 30.0]), np.array([40.0])
+        costs[dip] = [
+            float(cost(x, u, [t_amb, 0.0, 20.0, 26.0, 1.0, 1.0, 1.0, 26.0], p_global))
+            for t_amb in (0.5, 20.0)
+        ]
+
+    assert costs[0.3][0] == pytest.approx(costs[0.0][0] / 0.7)  # full dip at 0.5 degC
+    assert costs[0.3][1] == pytest.approx(costs[0.0][1], rel=1e-6)  # none when warm
+
+
+def test_max_slew_limits_upward_steps_only(tmp_path):
+    planner = I4bPlanner(
+        cfg=I4bPlannerConfig(building_params=sfh_1919_1948_0_soc, n_horizon=8, max_slew_K=2.0),
+        export_directory=tmp_path,
+    )
+
+    ctx, u0, x_traj, *_ = planner(_cold_obs(u_prev=30.0))
+    assert np.all(ctx.status == 0)
+    assert x_traj.shape[-1] == 4  # building states + u_prev
+    assert float(u0[0, 0]) <= 30.0 + 2.0 + 1e-3
+
+    warm = {
+        "state": [25.0, 25.0, 30.0],
+        "disturbances": {"T_amb": 15.0, "Qdot_gains": 0.0},
+        "u_prev": 50.0,
+    }
+    ctx, u0, *_ = planner(warm)
+    assert np.all(ctx.status == 0)
+    assert float(u0[0, 0]) < 50.0 - 2.0  # throttles down in one step
