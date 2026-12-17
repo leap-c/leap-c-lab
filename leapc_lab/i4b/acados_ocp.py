@@ -82,19 +82,8 @@ def default_solver_options(n_horizon: int) -> dict:
     return {"nlp_solver_tol_stat": 1e-4, "nlp_solver_max_iter": 50}
 
 
-def _cop_casadi(hp_model: Heatpump, T_HP: ca.SX, T_amb: ca.SX, defrost_dip: float = 0.0) -> ca.SX:
-    """COP as a CasADi expression, matching the HP model's .COP() method.
-
-    ``defrost_dip`` lowers the COP by up to that fraction around ``T_amb = 0.5 degC``
-    (Gaussian, width 2.5 K), where frosting and defrost cycles of air-source HPs peak.
-    """
-    cop = _base_cop_casadi(hp_model, T_HP, T_amb)
-    if defrost_dip > 0.0:
-        cop = cop * (1.0 - defrost_dip * ca.exp(-(((T_amb - 0.5) / 2.5) ** 2)))
-    return cop
-
-
-def _base_cop_casadi(hp_model: Heatpump, T_HP: ca.SX, T_amb: ca.SX) -> ca.SX:
+def _cop_casadi(hp_model: Heatpump, T_HP: ca.SX, T_amb: ca.SX) -> ca.SX:
+    """COP as a CasADi expression, matching the HP model's .COP() method."""
     if isinstance(hp_model, Heatpump_AW):
         # Pure polynomial arithmetic, works on SX symbols directly.
         return hp_model.COP(T_HP, T_amb)
@@ -160,8 +149,6 @@ def export_parametric_ocp(
     T_hp_min: float = 5.0,
     T_hp_max: float = 65.0,
     Qth_max: float = 26.0,
-    defrost_dip: float = 0.0,
-    max_slew_K: float = 0.0,
 ) -> tuple[AcadosOcp, AcadosParameterManager, gym.spaces.Dict, dict[str, np.ndarray]]:
     """Export the i4b MPC as a parametric acados OCP.
 
@@ -179,10 +166,6 @@ def export_parametric_ocp(
     default the quadratic weight ``ws``), hard limits ``0 <= Qth <= qth_max``
     (a stage-wise parameter, default ``Qth_max``) and
     ``T_hp_min <= T_HP <= T_hp_max``.
-
-    With ``max_slew_K > 0`` the state gets one extra entry, the previous supply
-    temperature ``u_prev``, and a stiffly penalized soft row caps upward ramps:
-    ``T_HP <= u_prev + max_slew_K``. Throttling down is free.
 
     Args:
         Ad: Discrete-time state matrix, shape (nx, nx), from
@@ -205,10 +188,6 @@ def export_parametric_ocp(
         T_hp_min: Lower bound on the supply temperature [degC].
         T_hp_max: Upper bound on the supply temperature [degC].
         Qth_max: Default of the stage-wise thermal power cap ``qth_max`` [kW].
-        defrost_dip: Peak relative COP loss from defrosting near 0.5 degC
-            (0 = off), see :func:`_cop_casadi`.
-        max_slew_K: Largest upward supply-temperature step per stage [K]
-            (0 = unlimited, no extra state).
 
     Returns:
         ``(ocp, parameter_manager, param_space, default_param)``.
@@ -261,17 +240,14 @@ def export_parametric_ocp(
     ######## Model ########
     ocp.model.name = name
 
-    slew = max_slew_K > 0.0
-    # with slew, the last state entry is the previous supply temperature u_prev
-    ocp.model.x = ca.SX.sym("x", nx + 1 if slew else nx)
+    ocp.model.x = ca.SX.sym("x", nx)
     ocp.model.u = ca.SX.sym("u", 1)  # T_HP [degC]
 
     x = ocp.model.x
     u = ocp.model.u
-    x_bldg = x[:nx]
     T_hp = u[0]
-    T_room = x_bldg[0]
-    T_hp_ret = x_bldg[-1]
+    T_room = x[0]
+    T_hp_ret = x[-1]
 
     # Assign the manager's symbols and defaults to the OCP
     manager.assign_to_ocp(ocp)
@@ -288,21 +264,18 @@ def export_parametric_ocp(
     Ed_sym = ca.reshape(Ed_flat, nx, nd)
     mdot_hp_sym = mdot_hp_flat[0]
 
-    x_next = Ad_sym @ x_bldg + Bd_sym @ u + Ed_sym @ d
-    ocp.model.disc_dyn_expr = ca.vertcat(x_next, u) if slew else x_next
+    ocp.model.disc_dyn_expr = Ad_sym @ x + Bd_sym @ u + Ed_sym @ d
 
     ######## Cost ########
     Qth = thermal_power_kw(mdot_hp_sym, T_hp, T_hp_ret)
     ocp.cost.cost_type = "EXTERNAL"
     ocp.cost.cost_type_e = "EXTERNAL"
-    cop = _cop_casadi(hp_model, T_hp, T_amb, defrost_dip)
-    ocp.model.cost_expr_ext_cost = Qth / (cop * 100) * grid_signal
+    ocp.model.cost_expr_ext_cost = Qth / (_cop_casadi(hp_model, T_hp, T_amb) * 100) * grid_signal
     ocp.model.cost_expr_ext_cost_e = ca.SX(0)
 
     ######## Constraints ########
     # h[0]: soft T_room >= T_set_lower, h[1]: soft T_room <= T_set_upper,
-    # h[2]: hard Qth >= 0, h[3]: hard Qth <= qth_max,
-    # h[4] (slew only): soft T_HP <= u_prev + max_slew_K
+    # h[2]: hard Qth >= 0, h[3]: hard Qth <= qth_max
     # Trick: slack weights are fixed after compilation, so the comfort rows are
     # scaled by parameters instead (L1 cost scales linearly, L2 quadratically).
     # Explicit slack controls with parametric cost would be the cleaner option.
@@ -312,14 +285,7 @@ def export_parametric_ocp(
         Qth,
         qth_max - Qth,
     ]
-    soft_rows = [0, 1]
     z, Z = (comfort or ComfortWeights.from_ws(ws)).slack_costs()
-    z_e, Z_e = z, Z
-    if slew:
-        # Soft so HPIPM stays feasible when u_prev starts below T_hp_ret - max_slew_K.
-        rows.append(x[nx] + max_slew_K - T_hp)
-        soft_rows.append(4)
-        z, Z = np.append(z, 100.0), np.append(Z, 1000.0)
     h_expr = ca.vertcat(*rows)
     # all rows are violated on their lower side
     lh, uh = np.zeros(len(rows)), np.full(len(rows), ACADOS_INFTY)
@@ -330,7 +296,7 @@ def export_parametric_ocp(
         setattr(ocp.model, "con_h_expr" + suffix, h_expr)
         setattr(ocp.constraints, "lh" + suffix, lh)
         setattr(ocp.constraints, "uh" + suffix, uh)
-        setattr(ocp.constraints, "idxsh" + suffix, np.array(soft_rows))
+        setattr(ocp.constraints, "idxsh" + suffix, np.array([0, 1]))
         for cost, value in (("zl", z), ("zu", z), ("Zl", Z), ("Zu", Z)):
             setattr(ocp.cost, cost + suffix, value.copy())
 
@@ -338,14 +304,14 @@ def export_parametric_ocp(
     ocp.constraints.lh_e = np.array([0.0, 0.0])
     ocp.constraints.uh_e = np.array([ACADOS_INFTY, ACADOS_INFTY])
     ocp.constraints.idxsh_e = np.array([0, 1])
-    for cost, value in (("zl", z_e), ("zu", z_e), ("Zl", Z_e), ("Zu", Z_e)):
+    for cost, value in (("zl", z), ("zu", z), ("Zl", Z), ("Zu", Z)):
         setattr(ocp.cost, cost + "_e", value.copy())
 
     ocp.constraints.lbu = np.array([T_hp_min])
     ocp.constraints.ubu = np.array([T_hp_max])
     ocp.constraints.idxbu = np.array([0])
 
-    ocp.constraints.x0 = 20.0 * np.ones(nx + 1 if slew else nx)
+    ocp.constraints.x0 = 20.0 * np.ones(nx)
 
     ######## Solver configuration ########
     ocp.solver_options.integrator_type = "DISCRETE"
