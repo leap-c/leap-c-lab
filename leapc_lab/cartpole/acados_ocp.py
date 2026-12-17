@@ -129,6 +129,9 @@ def export_parametric_ocp(
         ocp.model.cost_expr_ext_cost_e = 0.5 * (y_e - yref_e).T @ W_e @ (y_e - yref_e)
 
         ocp.solver_options.hessian_approx = "EXACT"
+        # The exact Hessian of the swing-up is indefinite; since acados 49c5186 its QPs fail
+        # (ACADOS_QP_FAILURE) unless convexified. MIRROR and PROJECT stall the SQP instead.
+        ocp.solver_options.regularize_method = "CONVEXIFY"
     elif cost_type == "NONLINEAR_LS":
         ocp.cost.cost_type = "NONLINEAR_LS"
         ocp.cost.cost_type_e = "NONLINEAR_LS"
