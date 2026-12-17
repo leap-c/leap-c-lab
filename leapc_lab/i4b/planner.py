@@ -58,7 +58,7 @@ class I4bPlannerConfig:
         comfort: Comfort penalties (``ws * s^2`` on both bounds if None).
         T_hp_min: Lower bound on the supply temperature [degC].
         T_hp_max: Upper bound on the supply temperature [degC].
-        Qth_max: Upper bound on the thermal power [kW].
+        Qth_max: Default thermal power cap [kW]; ``obs["qth_max"]`` overrides it.
     """
 
     building_params: dict | None = None
@@ -201,6 +201,8 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
                                     value, long ones cut.
                     "comfort":      {"lower": ..., "upper": ...} scales of
                                     cfg.comfort, default 1; scalar, (B, 1) or (B, N_fc)
+                    "qth_max":      thermal power cap [kW], default cfg.Qth_max;
+                                    also accepted as a forecast
 
                 Without a "price" forecast the objective is energy-only
                 (``grid_signal == 1``), see :class:`I4bPlannerConfig` for the
@@ -229,6 +231,7 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
         channels |= {
             "T_set_lower": setpoints.get("T_set_lower"),
             "T_set_upper": setpoints.get("T_set_upper"),
+            "qth_max": obs.get("qth_max"),
         }
         params_dict: dict[str, Any] = {}
         for name, current_value in channels.items():
