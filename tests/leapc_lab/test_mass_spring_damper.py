@@ -70,7 +70,7 @@ def test_solution(msd_controller):
     ocp_solver = msd_controller.planner.diff_mpc.diff_mpc_fun.forward_batch_solver.ocp_solvers[0]
 
     # Initialize p_global if necessary
-    ocp = ocp_solver.acados_ocp
+    ocp = ocp_solver.ocp
     if hasattr(ocp.model, "p_global") and ocp.model.p_global.shape[0] > 0:
         ocp_solver.set_p_global_and_precompute_dependencies(ocp.p_global_values)
 
