@@ -422,3 +422,27 @@ def test_stagewise_qth_max_caps_thermal_power(tmp_path):
     qth = _qth_along_horizon(x_cap, u_cap)
     assert float(qth[:2].max()) <= 3.0 + 1e-3
     assert float(qth.max()) <= 4.0 + 1e-3
+
+
+class _TunablePlanner(I4bPlanner):
+    tunable = True
+
+
+def test_tunable_ocp_keeps_the_solution_and_adds_differentiable_parameters(tmp_path):
+    cfg = I4bPlannerConfig(building_params=sfh_1919_1948_0_soc, n_horizon=8, dtype=torch.float64)
+    base = I4bPlanner(cfg, export_directory=tmp_path / "base")
+    tunable = _TunablePlanner(cfg, export_directory=tmp_path / "tunable")
+
+    _, u0_base, *_ = base(_observations(1))
+    ctx, u0, *_ = tunable(_observations(1))
+    assert np.all(ctx.status == 0)
+    torch.testing.assert_close(u0, u0_base, atol=1e-4, rtol=0)
+
+    # One kelvin of margin on the lower comfort bound asks for more heat, per house.
+    margin = torch.tensor([[0.0], [1.0]], dtype=torch.float64, requires_grad=True)
+    obs = _observations(2) | {"state": torch.tensor([[20.5, 18.0, 30.0]] * 2, dtype=torch.float64)}
+    ctx, u0, *_ = tunable(obs, params={"T_margin": margin})
+    assert np.all(ctx.status == 0)
+    assert u0[1] > u0[0] + 0.1
+    (grad,) = torch.autograd.grad(u0.sum(), margin)
+    assert torch.all(grad > 0)

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import torch
@@ -116,6 +116,9 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
         export_directory: Directory for generated acados C code.
     """
 
+    tunable: ClassVar[bool] = False
+    """Whether the OCP is exported with the extra parameters, see ``export_parametric_ocp``."""
+
     cfg: I4bPlannerConfig
     collate_fn_map = {AcadosDiffMpcCtx: collate_acados_diff_mpc_ctx}
 
@@ -159,6 +162,7 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
             T_hp_min=self.cfg.T_hp_min,
             T_hp_max=self.cfg.T_hp_max,
             Qth_max=self.cfg.Qth_max,
+            tunable=self.tunable,
         )
         diff_mpc = AcadosDiffMpcTorch(
             ocp=ocp,
@@ -220,7 +224,13 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
             temperature [degC], shape (B, 1).
         """
         x0 = _to_2d(obs["state"])
-        batch_size = x0.shape[0]
+        params_dict = self._solver_params(obs, params, x0.shape[0])
+        return self.diff_mpc(x0=x0, u0=action, params=params_dict, ctx=ctx)
+
+    def _solver_params(
+        self, obs: dict[str, Any], params: dict[str, torch.Tensor] | None, batch_size: int
+    ) -> dict[str, Any]:
+        """Translate ``obs`` and ``params`` of :meth:`forward` into solver parameters."""
         n_horizon = self.cfg.n_horizon
 
         disturbances = obs.get("disturbances", {})
@@ -272,7 +282,7 @@ class I4bPlanner(ParameterizedPlanner[AcadosDiffMpcCtx]):
         if params is not None:
             params_dict.update(_flatten_matrix_params(params))
 
-        return self.diff_mpc(x0=x0, u0=action, params=params_dict, ctx=ctx)
+        return params_dict
 
     def default_param(self, obs: np.ndarray | torch.Tensor | None = None) -> dict[str, np.ndarray]:
         return broadcast_default_param(self._default_param, obs)

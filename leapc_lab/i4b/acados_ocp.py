@@ -149,6 +149,7 @@ def export_parametric_ocp(
     T_hp_min: float = 5.0,
     T_hp_max: float = 65.0,
     Qth_max: float = 26.0,
+    tunable: bool = False,
 ) -> tuple[AcadosOcp, AcadosParameterManager, gym.spaces.Dict, dict[str, np.ndarray]]:
     """Export the i4b MPC as a parametric acados OCP.
 
@@ -188,6 +189,11 @@ def export_parametric_ocp(
         T_hp_min: Lower bound on the supply temperature [degC].
         T_hp_max: Upper bound on the supply temperature [degC].
         Qth_max: Default of the stage-wise thermal power cap ``qth_max`` [kW].
+        tunable: Also register the differentiable parameters ``T_margin`` (shift of the lower
+            comfort bound [K]), ``comfort_scale`` (factor on the lower comfort row) and
+            ``Qdot_bias`` (correction of the gains [kW]), and the stage-wise supply temperature
+            limits ``T_hp_lower`` and ``T_hp_upper``. The matrices keep their role. False
+            leaves the OCP unchanged.
 
     Returns:
         ``(ocp, parameter_manager, param_space, default_param)``.
@@ -222,6 +228,16 @@ def export_parametric_ocp(
     Ed_flat = register_runtime_matrix("Ed", Ed)
     mdot_hp_flat = register_runtime_matrix("mdot_hp", np.array([mdot_hp]))
 
+    T_margin: ca.SX | float = 0.0
+    comfort_scale: ca.SX | float = 1.0
+    Qdot_bias: ca.SX | float = 0.0
+    if tunable:
+        if "Qdot_gains" not in disturbance_keys:
+            raise ValueError("A tunable OCP needs the disturbance 'Qdot_gains'")
+        T_margin = manager.register_parameter("T_margin", np.zeros(1), differentiable=True)
+        comfort_scale = manager.register_parameter("comfort_scale", np.ones(1), differentiable=True)
+        Qdot_bias = manager.register_parameter("Qdot_bias", np.zeros(1), differentiable=True)
+
     # Non-differentiable stage-wise forecasts
     disturbance_defaults = {"T_amb": 5.0}  # gains default to 0 W
     disturbances = {
@@ -236,6 +252,13 @@ def export_parametric_ocp(
     comfort_lower = manager.register_parameter("comfort_lower", default=np.array([1.0]))
     comfort_upper = manager.register_parameter("comfort_upper", default=np.array([1.0]))
     qth_max = manager.register_parameter("qth_max", default=np.array([Qth_max]))
+
+    T_hp_limits = []
+    if tunable:
+        T_hp_limits = [
+            manager.register_parameter("T_hp_lower", default=np.array([T_hp_min])),
+            manager.register_parameter("T_hp_upper", default=np.array([T_hp_max])),
+        ]
 
     ######## Model ########
     ocp.model.name = name
@@ -252,7 +275,12 @@ def export_parametric_ocp(
     # Assign the manager's symbols and defaults to the OCP
     manager.assign_to_ocp(ocp)
 
-    d = ca.vertcat(*disturbances.values())
+    d = ca.vertcat(
+        *(
+            value + 1000.0 * Qdot_bias if tunable and key == "Qdot_gains" else value
+            for key, value in disturbances.items()
+        )
+    )
     nu, nd = u.shape[0], d.shape[0]
     expected = {"Ad": (nx, nx), "Bd": (nx, nu), "Ed": (nx, nd)}
     given = {"Ad": Ad.shape, "Bd": Bd.shape, "Ed": Ed.shape}
@@ -280,11 +308,13 @@ def export_parametric_ocp(
     # scaled by parameters instead (L1 cost scales linearly, L2 quadratically).
     # Explicit slack controls with parametric cost would be the cleaner option.
     rows = [
-        comfort_lower * (T_room - T_set_lower),
+        comfort_scale * comfort_lower * (T_room - T_set_lower - T_margin),
         comfort_upper * (T_set_upper - T_room),
         Qth,
         qth_max - Qth,
     ]
+    if tunable:
+        rows += [T_hp - T_hp_limits[0], T_hp_limits[1] - T_hp]
     z, Z = (comfort or ComfortWeights.from_ws(ws)).slack_costs()
     h_expr = ca.vertcat(*rows)
     # all rows are violated on their lower side
@@ -307,9 +337,10 @@ def export_parametric_ocp(
     for cost, value in (("zl", z), ("zu", z), ("Zl", Z), ("Zu", Z)):
         setattr(ocp.cost, cost + "_e", value.copy())
 
-    ocp.constraints.lbu = np.array([T_hp_min])
-    ocp.constraints.ubu = np.array([T_hp_max])
-    ocp.constraints.idxbu = np.array([0])
+    if not tunable:  # otherwise the parametric rows above limit T_HP
+        ocp.constraints.lbu = np.array([T_hp_min])
+        ocp.constraints.ubu = np.array([T_hp_max])
+        ocp.constraints.idxbu = np.array([0])
 
     ocp.constraints.x0 = 20.0 * np.ones(nx)
 
