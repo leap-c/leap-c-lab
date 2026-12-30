@@ -8,6 +8,7 @@ from warnings import warn
 from gymnasium import Env
 
 from leapc_lab.controller import CtxType, ParameterizedController
+from leapc_lab.distributions import BoundedDistribution, BoxSpace
 from leapc_lab.planner import ControllerFromPlanner, ParameterizedPlanner
 
 ExampleEnvName = Literal[
@@ -162,3 +163,29 @@ def create_controller(
         planner = create_planner(controller_name, reuse_code_base_dir, **kwargs)
         return ControllerFromPlanner(planner)
     return _create_from_registry("controller", controller_name, reuse_code_base_dir, **kwargs)
+
+
+DISTRIBUTION_REGISTRY: dict[str, tuple[str, str]] = {
+    "squashed_gaussian": ("leapc_lab.distributions", "SquashedGaussian"),
+    "beta": ("leapc_lab.distributions", "Beta"),
+}
+DistributionName = Literal["squashed_gaussian", "beta"]
+
+
+def create_distribution(
+    distribution_name: DistributionName, space: BoxSpace, **kwargs: Any
+) -> BoundedDistribution:
+    """Create a bounded distribution over the parameters of a planner.
+
+    Args:
+        distribution_name: Name of the distribution.
+        space: The named, bounded parameters that the distribution covers.
+        **kwargs: Additional keyword arguments passed to the distribution's constructor.
+
+    Returns:
+        An instance of the requested distribution, for a `leapc_lab.policy.PlannerPolicy`.
+    """
+    if distribution_name not in DISTRIBUTION_REGISTRY:
+        raise ValueError(f"Distribution '{distribution_name}' is not registered.")
+    module_path, cls_name = DISTRIBUTION_REGISTRY[distribution_name]
+    return getattr(import_module(module_path), cls_name)(space, **kwargs)
