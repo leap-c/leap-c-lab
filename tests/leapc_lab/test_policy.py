@@ -98,3 +98,15 @@ def test_failed_solves_are_reported_and_do_not_poison_the_gradient(planner):
     assert out.ok.tolist() == [True, False, True]
     grads = torch.autograd.grad(out.action[out.ok].sum(), list(policy.net.parameters()))
     assert all(torch.isfinite(g).all() for g in grads)
+
+
+def test_failed_solve_where_the_loss_ignores_the_solution(planner):
+    """leap-c then hands back no gradient at all, not zeros."""
+    policy = _policy(planner)
+    features, obs = _inputs()
+    obs = obs.clone()
+    obs[1, :4] = float("nan")
+    out = policy(features, obs)
+    loss = (0 * out.action[out.ok]).sum() + out.log_prob[out.ok].sum()
+    grads = torch.autograd.grad(loss, list(policy.net.parameters()))
+    assert all(torch.isfinite(g).all() for g in grads)

@@ -91,7 +91,10 @@ class PlannerPolicy(nn.Module):
             def mask(tensor: Tensor) -> None:
                 if tensor.requires_grad:
                     failed = ~ok.reshape(-1, *[1] * (tensor.ndim - 1))
-                    tensor.register_hook(lambda g: g.masked_fill(failed, 0.0))
+                    # leap-c hands back None where the loss does not depend on the solution.
+                    tensor.register_hook(
+                        lambda g: None if g is None else g.masked_fill(failed, 0.0)
+                    )
 
             _map(mask, obs)
             _map(mask, params)
